@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Fiches Mobiles",
+  "description": "Mini-éditeur de visuels techniques pour smartphones : loupes, flèches, icônes, légendes et export PNG transparent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
