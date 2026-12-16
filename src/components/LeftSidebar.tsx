@@ -33,6 +33,7 @@ interface LeftSidebarProps {
   selectedId: string | null;
   canvasWidth: number;
   canvasHeight: number;
+  safetyMargin: number;
   hasMainImage: boolean;
   onSelectLayer: (id: string) => void;
   onUploadMainImage: (file: File) => void;
@@ -67,6 +68,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   selectedId,
   canvasWidth,
   canvasHeight,
+  safetyMargin,
   hasMainImage,
   onSelectLayer,
   onUploadMainImage,
@@ -225,7 +227,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               const outOfBounds = isLayerOutOfSafeMargin(
                 layer,
                 canvasWidth,
-                canvasHeight
+                canvasHeight,
+                safetyMargin
               );
               const showDropAbove = draggedId !== null && dropSlot === displayIdx;
               const showDropBelow =
@@ -317,7 +320,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
                       {outOfBounds && (
                         <span
-                          title="Dépasse la marge de sécurité de 10 px"
+                          title={`Dépasse la marge de sécurité de ${safetyMargin} px`}
                           className="text-red-600 shrink-0"
                         >
                           <AlertTriangle className="w-3.5 h-3.5" />

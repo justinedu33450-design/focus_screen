@@ -154,7 +154,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-700">
-                Dimensions de sortie (max 600 × 490 px)
+                Dimensions de sortie (max 600 × 500 px)
               </span>
               <button
                 type="button"
@@ -224,7 +224,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 }}
                 className="px-2.5 py-1 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
               >
-                Maximum (600 × 490)
+                Maximum (600 × 500)
               </button>
             </div>
           </div>

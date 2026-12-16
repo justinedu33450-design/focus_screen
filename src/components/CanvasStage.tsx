@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, ImagePlus, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
 import {
+  CustomGuide,
   EditorDocument,
   EditorLayer,
-  SAFETY_MARGIN,
   SnapGuide,
 } from '../types/editor';
 import {
@@ -15,7 +15,12 @@ import {
   isMainImagePixelOpaque,
   renderDocumentToCanvas,
 } from '../utils/renderer';
-import { snapMoveBox, snapResizeEdge } from '../utils/snap';
+import {
+  GuideSnapTarget,
+  snapGuidePosition,
+  snapMoveBox,
+  snapResizeEdge,
+} from '../utils/snap';
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
@@ -37,10 +42,17 @@ interface DragState {
 interface CanvasStageProps {
   doc: EditorDocument;
   selectedId: string | null;
+  safetyMargin: number;
   showSafetyMargin: boolean;
   showRectCenters: boolean;
   snapEnabled: boolean;
   loupeAimMode: boolean;
+  customGuides: CustomGuide[];
+  selectedGuideId: string | null;
+  showCustomGuides: boolean;
+  onSelectGuide: (id: string | null) => void;
+  onAddGuide: (orientation: 'horizontal' | 'vertical', position: number) => void;
+  onUpdateGuide: (id: string, position: number) => void;
   onSelectLayer: (id: string | null) => void;
   onLiveChangeDoc: (nextDoc: EditorDocument) => void;
   onCommitDoc: (prevDoc: EditorDocument, nextDoc: EditorDocument) => void;
@@ -51,10 +63,17 @@ interface CanvasStageProps {
 export const CanvasStage: React.FC<CanvasStageProps> = ({
   doc,
   selectedId,
+  safetyMargin,
   showSafetyMargin,
   showRectCenters,
   snapEnabled,
   loupeAimMode,
+  customGuides,
+  selectedGuideId,
+  showCustomGuides,
+  onSelectGuide,
+  onAddGuide,
+  onUpdateGuide,
   onSelectLayer,
   onLiveChangeDoc,
   onCommitDoc,
@@ -68,6 +87,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [renderTick, setRenderTick] = useState(0);
   const dragRef = useRef<DragState | null>(null);
+  const guideDragRef = useRef<{
+    guideId: string;
+    orientation: 'horizontal' | 'vertical';
+    startClientX: number;
+    startClientY: number;
+    startPosition: number;
+  } | null>(null);
+  const rulerDragRef = useRef<{
+    orientation: 'horizontal' | 'vertical';
+    position: number;
+    inBounds: boolean;
+  } | null>(null);
+  const [pendingRulerGuide, setPendingRulerGuide] = useState<{
+    orientation: 'horizontal' | 'vertical';
+    position: number;
+    inBounds: boolean;
+  } | null>(null);
+  const [guideSnapHighlight, setGuideSnapHighlight] = useState<{
+    orientation: 'horizontal' | 'vertical';
+    position: number;
+    targets: GuideSnapTarget[];
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const latestDocRef = useRef(doc);
   latestDocRef.current = doc;
@@ -165,12 +206,73 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
   };
 
+  const hitTestCustomGuide = useCallback(
+    (cx: number, cy: number): CustomGuide | null => {
+      if (!showCustomGuides) return null;
+      const tol = 5 / viewZoom;
+      for (let i = customGuides.length - 1; i >= 0; i--) {
+        const g = customGuides[i];
+        if (g.orientation === 'vertical' && Math.abs(cx - g.position) <= tol) {
+          return g;
+        }
+        if (g.orientation === 'horizontal' && Math.abs(cy - g.position) <= tol) {
+          return g;
+        }
+      }
+      return null;
+    },
+    [customGuides, showCustomGuides, viewZoom]
+  );
+
+  const startGuideDrag = (e: React.PointerEvent, guide: CustomGuide) => {
+    e.stopPropagation();
+    onSelectGuide(guide.id);
+    guideDragRef.current = {
+      guideId: guide.id,
+      orientation: guide.orientation,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startPosition: guide.position,
+    };
+  };
+
+  const startNewGuideFromRuler = (
+    e: React.PointerEvent,
+    orientation: 'horizontal' | 'vertical'
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const pt = clientToCanvas(e.clientX, e.clientY);
+    const maxPos =
+      orientation === 'vertical' ? doc.canvasWidth : doc.canvasHeight;
+    const raw = orientation === 'vertical' ? pt.x : pt.y;
+    const initial = {
+      orientation,
+      position: Math.max(0, Math.min(maxPos, Math.round(raw))),
+      inBounds: raw >= 0 && raw <= maxPos,
+    };
+    rulerDragRef.current = initial;
+    setPendingRulerGuide(initial);
+  };
+
   const handleStagePointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const pt = clientToCanvas(e.clientX, e.clientY);
+    const hitGuide = hitTestCustomGuide(pt.x, pt.y);
+    // If clicking an already-selected guide line or clicking a guide on empty canvas
+    if (hitGuide && hitGuide.id === selectedGuideId) {
+      startGuideDrag(e, hitGuide);
+      return;
+    }
     const hit = hitTestLayer(pt.x, pt.y);
     if (!hit) {
+      if (hitGuide) {
+        startGuideDrag(e, hitGuide);
+        return;
+      }
       onSelectLayer(null);
+      onSelectGuide(null);
       return;
     }
     startMove(e, hit);
@@ -280,7 +382,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           drag.layerId,
           drag.startDoc.canvasWidth,
           drag.startDoc.canvasHeight,
-          snapEnabled
+          snapEnabled,
+          safetyMargin,
+          showCustomGuides ? customGuides : []
         );
         setGuides(snapped.guides);
 
@@ -374,7 +478,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              customGuides
             );
             if (snapped.guide) activeGuides.push(snapped.guide);
             if (affectsEast) {
@@ -401,7 +507,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              customGuides
             );
             if (snapped.guide) activeGuides.push(snapped.guide);
             if (affectsSouth) {
@@ -455,7 +563,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              showCustomGuides ? customGuides : []
             );
             if (s.guide) activeGuides.push(s.guide);
             nextW = Math.max(16, s.value - sb.x);
@@ -468,7 +578,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              showCustomGuides ? customGuides : []
             );
             if (s.guide) activeGuides.push(s.guide);
             const right = sb.x + sb.width;
@@ -483,7 +595,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              showCustomGuides ? customGuides : []
             );
             if (s.guide) activeGuides.push(s.guide);
             nextH = Math.max(16, s.value - sb.y);
@@ -496,7 +610,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               drag.layerId,
               drag.startDoc.canvasWidth,
               drag.startDoc.canvasHeight,
-              snapEnabled
+              snapEnabled,
+              safetyMargin,
+              showCustomGuides ? customGuides : []
             );
             if (s.guide) activeGuides.push(s.guide);
             const bottom = sb.y + sb.height;
@@ -533,7 +649,82 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
     };
 
-    const onPointerUp = () => {
+    const resolveGuidePosition = (
+      raw: number,
+      orientation: 'horizontal' | 'vertical',
+      shiftKey: boolean,
+      altKey: boolean
+    ) => {
+      const currentDoc = latestDocRef.current;
+      const maxPos =
+        orientation === 'vertical'
+          ? currentDoc.canvasWidth
+          : currentDoc.canvasHeight;
+      if (shiftKey) {
+        const stepped = Math.round(raw / 10) * 10;
+        return {
+          position: Math.max(0, Math.min(maxPos, stepped)),
+          snapped: false,
+          matchedTargets: [] as GuideSnapTarget[],
+        };
+      }
+      return snapGuidePosition(
+        raw,
+        orientation,
+        currentDoc.layers,
+        currentDoc.canvasWidth,
+        currentDoc.canvasHeight,
+        snapEnabled && !altKey,
+        safetyMargin,
+        currentDoc.subjectSlot,
+        6 / viewZoom
+      );
+    };
+
+    const onPointerMoveCustomGuide = (e: PointerEvent) => {
+      const gd = guideDragRef.current;
+      if (!gd) return;
+      const delta =
+        gd.orientation === 'vertical'
+          ? (e.clientX - gd.startClientX) / viewZoom
+          : (e.clientY - gd.startClientY) / viewZoom;
+      const raw = gd.startPosition + delta;
+      const res = resolveGuidePosition(raw, gd.orientation, e.shiftKey, e.altKey);
+      onUpdateGuide(gd.guideId, res.position);
+      setGuideSnapHighlight(
+        res.snapped
+          ? {
+              orientation: gd.orientation,
+              position: res.position,
+              targets: res.matchedTargets,
+            }
+          : null
+      );
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (rulerDragRef.current) {
+        const rd = rulerDragRef.current;
+        rulerDragRef.current = null;
+        setPendingRulerGuide(null);
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const maxPos =
+          rd.orientation === 'vertical'
+            ? latestDocRef.current.canvasWidth
+            : latestDocRef.current.canvasHeight;
+        const raw = rd.orientation === 'vertical' ? pt.x : pt.y;
+        if (raw >= 0 && raw <= maxPos) {
+          const res = resolveGuidePosition(
+            raw,
+            rd.orientation,
+            e.shiftKey,
+            e.altKey
+          );
+          onAddGuide(rd.orientation, res.position);
+        }
+      }
+      setGuideSnapHighlight(null);
+      guideDragRef.current = null;
       const drag = dragRef.current;
       if (!drag) return;
       dragRef.current = null;
@@ -543,13 +734,55 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
     };
 
-    window.addEventListener('pointermove', onPointerMove);
+    const handleWindowMove = (e: PointerEvent) => {
+      if (rulerDragRef.current) {
+        const { orientation } = rulerDragRef.current;
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const maxPos =
+          orientation === 'vertical'
+            ? latestDocRef.current.canvasWidth
+            : latestDocRef.current.canvasHeight;
+        const raw = orientation === 'vertical' ? pt.x : pt.y;
+        const inBounds = raw >= 0 && raw <= maxPos;
+        const res = inBounds
+          ? resolveGuidePosition(raw, orientation, e.shiftKey, e.altKey)
+          : {
+              position: Math.max(0, Math.min(maxPos, Math.round(raw))),
+              snapped: false,
+              matchedTargets: [] as GuideSnapTarget[],
+            };
+        const next = {
+          orientation,
+          position: res.position,
+          inBounds,
+        };
+        rulerDragRef.current = next;
+        setPendingRulerGuide(next);
+        setGuideSnapHighlight(
+          inBounds && res.snapped
+            ? {
+                orientation,
+                position: res.position,
+                targets: res.matchedTargets,
+              }
+            : null
+        );
+        return;
+      }
+      if (guideDragRef.current) {
+        onPointerMoveCustomGuide(e);
+        return;
+      }
+      onPointerMove(e);
+    };
+
+    window.addEventListener('pointermove', handleWindowMove);
     window.addEventListener('pointerup', onPointerUp);
     return () => {
-      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointermove', handleWindowMove);
       window.removeEventListener('pointerup', onPointerUp);
     };
-  }, [clientToCanvas, onCommitDoc, onLiveChangeDoc, snapEnabled, viewZoom]);
+  }, [clientToCanvas, customGuides, onAddGuide, onCommitDoc, onLiveChangeDoc, onUpdateGuide, safetyMargin, showCustomGuides, snapEnabled, viewZoom]);
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -562,7 +795,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const selectedBox = selectedLayer ? getLayerBox(selectedLayer) : null;
   const outOfMarginLayers = doc.layers.filter((l) =>
-    isLayerOutOfSafeMargin(l, doc.canvasWidth, doc.canvasHeight)
+    isLayerOutOfSafeMargin(l, doc.canvasWidth, doc.canvasHeight, safetyMargin)
   );
 
   const handles: { id: ResizeHandle; cursor: string; x: number; y: number }[] =
@@ -578,6 +811,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           { id: 'w', cursor: 'ew-resize', x: 0, y: 0.5 },
         ]
       : [];
+
+  const hasMainImage = doc.layers.some((l) => l.type === 'main-image');
 
   return (
     <main
@@ -617,9 +852,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           <svg
             width={doc.canvasWidth * viewZoom}
             height={18}
-            className="block overflow-visible pointer-events-none shrink-0"
-            aria-hidden="true"
+            onPointerDown={(e) => startNewGuideFromRuler(e, 'horizontal')}
+            className="block overflow-visible pointer-events-auto cursor-ns-resize select-none shrink-0 rounded-[2px] hover:bg-slate-200/60 transition-colors"
           >
+            <title>Glisser vers le bas pour ajouter un repère horizontal</title>
             <line
               x1={0}
               y1={17.5}
@@ -670,6 +906,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 </g>
               );
             })}
+            {/* Clickable vertical guide markers on top ruler */}
+            {showCustomGuides &&
+              customGuides
+                .filter((g) => g.orientation === 'vertical')
+                .map((g) => {
+                  const x = g.position * viewZoom;
+                  const isSel = g.id === selectedGuideId;
+                  return (
+                    <polygon
+                      key={`rm-v-${g.id}`}
+                      points={`${x - 4},10 ${x + 4},10 ${x},17`}
+                      fill={isSel ? '#2563EB' : '#0891B2'}
+                      className="pointer-events-auto cursor-ew-resize"
+                      onPointerDown={(e) => startGuideDrag(e, g)}
+                    />
+                  );
+                })}
           </svg>
         </div>
 
@@ -678,9 +931,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           <svg
             width={18}
             height={doc.canvasHeight * viewZoom}
-            className="block overflow-visible pointer-events-none shrink-0 mr-1"
-            aria-hidden="true"
+            onPointerDown={(e) => startNewGuideFromRuler(e, 'vertical')}
+            className="block overflow-visible pointer-events-auto cursor-ew-resize select-none shrink-0 mr-1 rounded-[2px] hover:bg-slate-200/60 transition-colors"
           >
+            <title>Glisser vers la droite pour ajouter un repère vertical</title>
             <line
               x1={17.5}
               y1={0}
@@ -733,6 +987,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 </g>
               );
             })}
+            {/* Clickable horizontal guide markers on left ruler */}
+            {showCustomGuides &&
+              customGuides
+                .filter((g) => g.orientation === 'horizontal')
+                .map((g) => {
+                  const y = g.position * viewZoom;
+                  const isSel = g.id === selectedGuideId;
+                  return (
+                    <polygon
+                      key={`rm-h-${g.id}`}
+                      points={`10,${y - 4} 10,${y + 4} 17,${y}`}
+                      fill={isSel ? '#2563EB' : '#0891B2'}
+                      className="pointer-events-auto cursor-ns-resize"
+                      onPointerDown={(e) => startGuideDrag(e, g)}
+                    />
+                  );
+                })}
           </svg>
 
           {/* Artboard container */}
@@ -754,8 +1025,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           className="block w-full h-full pointer-events-none"
         />
 
-        {/* Empty state CTA overlay when canvas has no layers */}
-        {doc.layers.length === 0 && (
+        {/* Empty state CTA overlay when canvas has no layers and no template slot */}
+        {doc.layers.length === 0 && !doc.subjectSlot && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-white/75 backdrop-blur-[1px]">
             <div className="max-w-xs space-y-3">
               <p className="text-sm font-semibold text-slate-800">
@@ -797,13 +1068,52 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           viewBox={`0 0 ${doc.canvasWidth} ${doc.canvasHeight}`}
           className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
         >
-          {/* 10px Safety Margin */}
-          {showSafetyMargin && (
+          {/* Template reserved phone slot placeholder when no main-image is loaded */}
+          {!hasMainImage && doc.subjectSlot && (
+            <g>
+              <rect
+                x={doc.subjectSlot.x}
+                y={doc.subjectSlot.y}
+                width={doc.subjectSlot.width}
+                height={doc.subjectSlot.height}
+                rx={18}
+                ry={18}
+                fill="rgba(31, 58, 95, 0.06)"
+                stroke="rgba(31, 58, 95, 0.55)"
+                strokeWidth={1.5 / viewZoom}
+                strokeDasharray={`${5 / viewZoom} ${4 / viewZoom}`}
+              />
+              <text
+                x={doc.subjectSlot.x + doc.subjectSlot.width / 2}
+                y={doc.subjectSlot.y + doc.subjectSlot.height / 2 - 6}
+                textAnchor="middle"
+                fontSize={11}
+                fontWeight="600"
+                fill="#1F3A5F"
+                fontFamily="Plus Jakarta Sans, sans-serif"
+              >
+                Emplacement téléphone
+              </text>
+              <text
+                x={doc.subjectSlot.x + doc.subjectSlot.width / 2}
+                y={doc.subjectSlot.y + doc.subjectSlot.height / 2 + 10}
+                textAnchor="middle"
+                fontSize={9.5}
+                fill="#475569"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {doc.subjectSlot.width} × {doc.subjectSlot.height} px · Déposez un PNG
+              </text>
+            </g>
+          )}
+
+          {/* Safety Margin */}
+          {showSafetyMargin && safetyMargin > 0 && (
             <rect
-              x={SAFETY_MARGIN}
-              y={SAFETY_MARGIN}
-              width={Math.max(0, doc.canvasWidth - SAFETY_MARGIN * 2)}
-              height={Math.max(0, doc.canvasHeight - SAFETY_MARGIN * 2)}
+              x={safetyMargin}
+              y={safetyMargin}
+              width={Math.max(0, doc.canvasWidth - safetyMargin * 2)}
+              height={Math.max(0, doc.canvasHeight - safetyMargin * 2)}
               fill="none"
               stroke="rgba(31, 58, 95, 0.45)"
               strokeWidth={1 / viewZoom}
@@ -913,6 +1223,312 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               />
             );
           })}
+
+          {/* Custom Precision Guides */}
+          {showCustomGuides &&
+            customGuides.map((g) => {
+            const isSel = g.id === selectedGuideId;
+            const isGuideSnapped =
+              isSel &&
+              guideSnapHighlight !== null &&
+              guideSnapHighlight.orientation === g.orientation &&
+              guideSnapHighlight.position === g.position;
+            const activeColor = isGuideSnapped ? '#059669' : '#2563EB';
+            return g.orientation === 'vertical' ? (
+              <g key={g.id}>
+                <line
+                  x1={g.position}
+                  y1={0}
+                  x2={g.position}
+                  y2={doc.canvasHeight}
+                  stroke={isSel ? activeColor : '#0891B2'}
+                  strokeWidth={(isSel ? 1.75 : 1) / viewZoom}
+                  strokeDasharray={
+                    isSel ? undefined : `${5 / viewZoom} ${3 / viewZoom}`
+                  }
+                />
+                {isSel && (
+                  <g>
+                    <rect
+                      x={Math.min(
+                        doc.canvasWidth - 36 / viewZoom,
+                        Math.max(2 / viewZoom, g.position + 3 / viewZoom)
+                      )}
+                      y={3 / viewZoom}
+                      width={34 / viewZoom}
+                      height={14 / viewZoom}
+                      rx={3 / viewZoom}
+                      fill={activeColor}
+                    />
+                    <text
+                      x={
+                        Math.min(
+                          doc.canvasWidth - 36 / viewZoom,
+                          Math.max(2 / viewZoom, g.position + 3 / viewZoom)
+                        ) +
+                        17 / viewZoom
+                      }
+                      y={12.5 / viewZoom}
+                      textAnchor="middle"
+                      fontSize={8.5 / viewZoom}
+                      fontWeight="600"
+                      fill="#FFFFFF"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      X:{g.position}
+                    </text>
+                  </g>
+                )}
+              </g>
+            ) : (
+              <g key={g.id}>
+                <line
+                  x1={0}
+                  y1={g.position}
+                  x2={doc.canvasWidth}
+                  y2={g.position}
+                  stroke={isSel ? activeColor : '#0891B2'}
+                  strokeWidth={(isSel ? 1.75 : 1) / viewZoom}
+                  strokeDasharray={
+                    isSel ? undefined : `${5 / viewZoom} ${3 / viewZoom}`
+                  }
+                />
+                {isSel && (
+                  <g>
+                    <rect
+                      x={3 / viewZoom}
+                      y={Math.min(
+                        doc.canvasHeight - 16 / viewZoom,
+                        Math.max(2 / viewZoom, g.position + 3 / viewZoom)
+                      )}
+                      width={34 / viewZoom}
+                      height={14 / viewZoom}
+                      rx={3 / viewZoom}
+                      fill={activeColor}
+                    />
+                    <text
+                      x={20 / viewZoom}
+                      y={
+                        Math.min(
+                          doc.canvasHeight - 16 / viewZoom,
+                          Math.max(2 / viewZoom, g.position + 3 / viewZoom)
+                        ) +
+                        10 / viewZoom
+                      }
+                      textAnchor="middle"
+                      fontSize={8.5 / viewZoom}
+                      fontWeight="600"
+                      fill="#FFFFFF"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      Y:{g.position}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+
+          {/* Live preview of guide currently dragged from top or left ruler */}
+          {pendingRulerGuide && pendingRulerGuide.inBounds && (() => {
+            const isSnapped =
+              guideSnapHighlight !== null &&
+              guideSnapHighlight.orientation === pendingRulerGuide.orientation &&
+              guideSnapHighlight.position === pendingRulerGuide.position;
+            const previewColor = isSnapped ? '#059669' : '#2563EB';
+            return pendingRulerGuide.orientation === 'vertical' ? (
+              <g>
+                <line
+                  x1={pendingRulerGuide.position}
+                  y1={0}
+                  x2={pendingRulerGuide.position}
+                  y2={doc.canvasHeight}
+                  stroke={previewColor}
+                  strokeWidth={1.5 / viewZoom}
+                  strokeDasharray={isSnapped ? undefined : `${4 / viewZoom} ${3 / viewZoom}`}
+                />
+                <rect
+                  x={Math.min(
+                    doc.canvasWidth - 36 / viewZoom,
+                    Math.max(2 / viewZoom, pendingRulerGuide.position + 3 / viewZoom)
+                  )}
+                  y={3 / viewZoom}
+                  width={34 / viewZoom}
+                  height={14 / viewZoom}
+                  rx={3 / viewZoom}
+                  fill={previewColor}
+                />
+                <text
+                  x={
+                    Math.min(
+                      doc.canvasWidth - 36 / viewZoom,
+                      Math.max(2 / viewZoom, pendingRulerGuide.position + 3 / viewZoom)
+                    ) +
+                    17 / viewZoom
+                  }
+                  y={12.5 / viewZoom}
+                  textAnchor="middle"
+                  fontSize={8.5 / viewZoom}
+                  fontWeight="600"
+                  fill="#FFFFFF"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  X:{pendingRulerGuide.position}
+                </text>
+              </g>
+            ) : (
+              <g>
+                <line
+                  x1={0}
+                  y1={pendingRulerGuide.position}
+                  x2={doc.canvasWidth}
+                  y2={pendingRulerGuide.position}
+                  stroke={previewColor}
+                  strokeWidth={1.5 / viewZoom}
+                  strokeDasharray={isSnapped ? undefined : `${4 / viewZoom} ${3 / viewZoom}`}
+                />
+                <rect
+                  x={3 / viewZoom}
+                  y={Math.min(
+                    doc.canvasHeight - 16 / viewZoom,
+                    Math.max(2 / viewZoom, pendingRulerGuide.position + 3 / viewZoom)
+                  )}
+                  width={34 / viewZoom}
+                  height={14 / viewZoom}
+                  rx={3 / viewZoom}
+                  fill={previewColor}
+                />
+                <text
+                  x={20 / viewZoom}
+                  y={
+                    Math.min(
+                      doc.canvasHeight - 16 / viewZoom,
+                      Math.max(2 / viewZoom, pendingRulerGuide.position + 3 / viewZoom)
+                    ) +
+                    10 / viewZoom
+                  }
+                  textAnchor="middle"
+                  fontSize={8.5 / viewZoom}
+                  fontWeight="600"
+                  fill="#FFFFFF"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  Y:{pendingRulerGuide.position}
+                </text>
+              </g>
+            );
+          })()}
+
+          {/* Magnetic snap target highlights while dragging a guide */}
+          {guideSnapHighlight &&
+            guideSnapHighlight.targets.map((t, idx) => {
+              const pos = guideSnapHighlight.position;
+              const isVertical = guideSnapHighlight.orientation === 'vertical';
+              if (t.kind === 'element' && t.layerId) {
+                const targetLayer = doc.layers.find((l) => l.id === t.layerId);
+                if (!targetLayer) return null;
+                const b = getLayerVisualBounds(targetLayer);
+                const r = 3 / viewZoom;
+                return (
+                  <g key={`gs-el-${t.layerId}-${idx}`}>
+                    <rect
+                      x={b.x}
+                      y={b.y}
+                      width={b.width}
+                      height={b.height}
+                      fill="none"
+                      stroke="#059669"
+                      strokeOpacity={0.45}
+                      strokeWidth={1 / viewZoom}
+                      strokeDasharray={`${3 / viewZoom} ${2 / viewZoom}`}
+                    />
+                    {isVertical ? (
+                      <>
+                        <line
+                          x1={pos}
+                          y1={b.y}
+                          x2={pos}
+                          y2={b.y + b.height}
+                          stroke="#059669"
+                          strokeWidth={2 / viewZoom}
+                        />
+                        {t.role === 'half' && (
+                          <circle
+                            cx={pos}
+                            cy={b.y + b.height / 2}
+                            r={r}
+                            fill="#059669"
+                            stroke="#FFFFFF"
+                            strokeWidth={1 / viewZoom}
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <line
+                          x1={b.x}
+                          y1={pos}
+                          x2={b.x + b.width}
+                          y2={pos}
+                          stroke="#059669"
+                          strokeWidth={2 / viewZoom}
+                        />
+                        {t.role === 'half' && (
+                          <circle
+                            cx={b.x + b.width / 2}
+                            cy={pos}
+                            r={r}
+                            fill="#059669"
+                            stroke="#FFFFFF"
+                            strokeWidth={1 / viewZoom}
+                          />
+                        )}
+                      </>
+                    )}
+                  </g>
+                );
+              }
+              if (t.kind === 'center') {
+                const cx = isVertical ? pos : doc.canvasWidth / 2;
+                const cy = isVertical ? doc.canvasHeight / 2 : pos;
+                const d = 4.5 / viewZoom;
+                return (
+                  <g key={`gs-center-${idx}`}>
+                    <polygon
+                      points={`${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`}
+                      fill="#059669"
+                      stroke="#FFFFFF"
+                      strokeWidth={1 / viewZoom}
+                    />
+                  </g>
+                );
+              }
+              if (t.kind === 'slot' && doc.subjectSlot) {
+                const s = doc.subjectSlot;
+                return isVertical ? (
+                  <line
+                    key={`gs-slot-${idx}`}
+                    x1={pos}
+                    y1={s.y}
+                    x2={pos}
+                    y2={s.y + s.height}
+                    stroke="#059669"
+                    strokeWidth={2 / viewZoom}
+                  />
+                ) : (
+                  <line
+                    key={`gs-slot-${idx}`}
+                    x1={s.x}
+                    y1={pos}
+                    x2={s.x + s.width}
+                    y2={pos}
+                    stroke="#059669"
+                    strokeWidth={2 / viewZoom}
+                  />
+                );
+              }
+              return null;
+            })}
 
           {/* Snapping Guides */}
           {guides.map((g, i) =>
@@ -1063,7 +1679,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
         {outOfMarginLayers.length > 0 && (
           <span className="text-red-600 font-medium">
-            {outOfMarginLayers.length} élément{outOfMarginLayers.length > 1 ? 's' : ''} hors marge de 10 px
+            {outOfMarginLayers.length} élément{outOfMarginLayers.length > 1 ? 's' : ''} hors marge de {safetyMargin} px
           </span>
         )}
 

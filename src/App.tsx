@@ -2,15 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CanvasStage } from './components/CanvasStage';
 import { ExportModal } from './components/ExportModal';
 import { LayerMoveAction, LeftSidebar } from './components/LeftSidebar';
+import { PreviewModal } from './components/PreviewModal';
 import { RightInspector } from './components/RightInspector';
+import { TemplatesModal } from './components/TemplatesModal';
 import { TopBar } from './components/TopBar';
 import {
   ArrowLayer,
+  CustomGuide,
   DEFAULT_ACCENT_COLOR,
   DEFAULT_TEXT_PRESETS,
   EditorDocument,
   EditorLayer,
   IconLayer,
+  LayoutTemplate,
   MAX_CANVAS_HEIGHT,
   MAX_CANVAS_WIDTH,
   MAX_HISTORY_STEPS,
@@ -23,6 +27,17 @@ import {
 import { getLayerVisualBounds } from './utils/bounds';
 import { createDemoDocument } from './utils/demoPreset';
 import { trimTransparentPixels } from './utils/imageTrim';
+import {
+  applyTemplateToDocument,
+  createTemplateFromDocument,
+  exportTemplatesToJson,
+  fitImageInSlot,
+  loadDefaultTemplateId,
+  loadTemplatesFromStorage,
+  parseImportedTemplatesJson,
+  saveDefaultTemplateId,
+  saveTemplatesToStorage,
+} from './utils/templates';
 
 const PRESETS_STORAGE_KEY = 'atelier_fiches_text_presets_v1';
 
@@ -59,19 +74,44 @@ function measureImageDataUrl(
 
 const INITIAL_DOC: EditorDocument = {
   canvasWidth: 360,
-  canvasHeight: 490,
+  canvasHeight: 500,
   layers: [],
+  subjectSlot: null,
 };
 
 export default function App() {
-  const [doc, setDoc] = useState<EditorDocument>(INITIAL_DOC);
+  const [templates, setTemplates] = useState<LayoutTemplate[]>(() =>
+    loadTemplatesFromStorage()
+  );
+  const [defaultTemplateId, setDefaultTemplateId] = useState<string | null>(() => {
+    const savedId = loadDefaultTemplateId();
+    if (!savedId) return null;
+    const savedList = loadTemplatesFromStorage();
+    return savedList.some((t) => t.id === savedId) ? savedId : null;
+  });
+
+  const [doc, setDoc] = useState<EditorDocument>(() => {
+    const savedList = loadTemplatesFromStorage();
+    const defId = loadDefaultTemplateId();
+    const defTpl = defId ? savedList.find((t) => t.id === defId) : undefined;
+    if (defTpl) {
+      return applyTemplateToDocument(defTpl, INITIAL_DOC).nextDoc;
+    }
+    return INITIAL_DOC;
+  });
   const [past, setPast] = useState<EditorDocument[]>([]);
   const [future, setFuture] = useState<EditorDocument[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [customGuides, setCustomGuides] = useState<CustomGuide[]>([]);
+  const [selectedGuideId, setSelectedGuideId] = useState<string | null>(null);
+  const [showCustomGuides, setShowCustomGuides] = useState<boolean>(true);
+  const [safetyMargin, setSafetyMargin] = useState<number>(SAFETY_MARGIN);
   const [showSafetyMargin, setShowSafetyMargin] = useState<boolean>(true);
   const [showRectCenters, setShowRectCenters] = useState<boolean>(true);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [loupeAimMode, setLoupeAimMode] = useState<boolean>(false);
+  const [templatesOpen, setTemplatesOpen] = useState<boolean>(false);
+  const [previewOpen, setPreviewOpen] = useState<boolean>(false);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
 
   const [textPresets, setTextPresets] = useState<string[]>(() => {
@@ -94,6 +134,14 @@ export default function App() {
       // ignore storage errors
     }
   }, [textPresets]);
+
+  useEffect(() => {
+    saveTemplatesToStorage(templates);
+  }, [templates]);
+
+  useEffect(() => {
+    saveDefaultTemplateId(defaultTemplateId);
+  }, [defaultTemplateId]);
 
   // Ref for latest doc to avoid stale closures in keyboard handlers
   const docRef = useRef(doc);
@@ -131,7 +179,50 @@ export default function App() {
 
   const handleSelectLayer = useCallback((id: string | null) => {
     setSelectedId(id);
+    if (id !== null) {
+      setSelectedGuideId(null);
+    }
     setLoupeAimMode(false);
+  }, []);
+
+  const handleSelectGuide = useCallback((id: string | null) => {
+    setSelectedGuideId(id);
+    if (id !== null) {
+      setSelectedId(null);
+      setLoupeAimMode(false);
+    }
+  }, []);
+
+  const handleAddGuide = useCallback(
+    (orientation: 'horizontal' | 'vertical', position: number) => {
+      const next: CustomGuide = {
+        id: createId('guide'),
+        orientation,
+        position,
+      };
+      setCustomGuides((prev) => [...prev, next]);
+      setShowCustomGuides(true);
+      setSelectedGuideId(next.id);
+      setSelectedId(null);
+      setLoupeAimMode(false);
+    },
+    []
+  );
+
+  const handleUpdateGuide = useCallback((id: string, position: number) => {
+    setCustomGuides((prev) =>
+      prev.map((g) => (g.id === id ? { ...g, position } : g))
+    );
+  }, []);
+
+  const handleDeleteGuide = useCallback((id: string) => {
+    setCustomGuides((prev) => prev.filter((g) => g.id !== id));
+    setSelectedGuideId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleClearAllGuides = useCallback(() => {
+    setCustomGuides([]);
+    setSelectedGuideId(null);
   }, []);
 
   const handleUpdateLayer = useCallback(
@@ -186,19 +277,19 @@ export default function App() {
       const nextWidth = fitW
         ? Math.max(
             MIN_CANVAS_SIZE,
-            Math.min(MAX_CANVAS_WIDTH, contentW + SAFETY_MARGIN * 2)
+            Math.min(MAX_CANVAS_WIDTH, contentW + safetyMargin * 2)
           )
         : current.canvasWidth;
 
       const nextHeight = fitH
         ? Math.max(
             MIN_CANVAS_SIZE,
-            Math.min(MAX_CANVAS_HEIGHT, contentH + SAFETY_MARGIN * 2)
+            Math.min(MAX_CANVAS_HEIGHT, contentH + safetyMargin * 2)
           )
         : current.canvasHeight;
 
-      const dx = fitW ? Math.round(SAFETY_MARGIN - minX) : 0;
-      const dy = fitH ? Math.round(SAFETY_MARGIN - minY) : 0;
+      const dx = fitW ? Math.round(safetyMargin - minX) : 0;
+      const dy = fitH ? Math.round(safetyMargin - minY) : 0;
 
       const nextLayers = current.layers.map((l) => ({
         ...l,
@@ -210,10 +301,22 @@ export default function App() {
         canvasWidth: nextWidth,
         canvasHeight: nextHeight,
         layers: nextLayers,
+        subjectSlot: current.subjectSlot
+          ? {
+              ...current.subjectSlot,
+              x: current.subjectSlot.x + dx,
+              y: current.subjectSlot.y + dy,
+            }
+          : current.subjectSlot,
       });
     },
-    [commitChange]
+    [commitChange, safetyMargin]
   );
+
+  const handleSafetyMarginChange = useCallback((nextMargin: number) => {
+    setSafetyMargin(nextMargin);
+    setShowSafetyMargin(true);
+  }, []);
 
   const handleUploadMainImage = useCallback(
     async (file: File) => {
@@ -225,13 +328,25 @@ export default function App() {
         (l): l is MainImageLayer => l.type === 'main-image'
       );
 
+      const placement = current.subjectSlot
+        ? fitImageInSlot(dims.width, dims.height, current.subjectSlot)
+        : (() => {
+            const maxW = Math.max(40, current.canvasWidth - 40);
+            const maxH = Math.max(40, current.canvasHeight - 40);
+            const scale = Math.min(maxW / dims.width, maxH / dims.height, 1);
+            const w = Math.max(40, Math.round(dims.width * scale));
+            const h = Math.max(40, Math.round(dims.height * scale));
+            return {
+              x: Math.round((current.canvasWidth - w) / 2),
+              y: Math.round((current.canvasHeight - h) / 2),
+              width: w,
+              height: h,
+            };
+          })();
+
+      const displayName = file.name.replace(/\.[^.]+$/, '') || 'Image principale';
+
       if (existing) {
-        // Keep current position/height ratio or fit cleanly if replacing
-        const maxW = current.canvasWidth - 40;
-        const maxH = current.canvasHeight - 40;
-        const scale = Math.min(maxW / dims.width, maxH / dims.height, 1);
-        const w = Math.max(40, Math.round(dims.width * scale));
-        const h = Math.max(40, Math.round(dims.height * scale));
         const nextLayers = current.layers.map((l) =>
           l.id === existing.id
             ? {
@@ -239,38 +354,38 @@ export default function App() {
                 src,
                 naturalWidth: dims.width,
                 naturalHeight: dims.height,
-                width: w,
-                height: h,
-                x: Math.round((current.canvasWidth - w) / 2),
-                y: Math.round((current.canvasHeight - h) / 2),
-                name: file.name.replace(/\.[^.]+$/, '') || 'Image principale',
+                width: placement.width,
+                height: placement.height,
+                x: placement.x,
+                y: placement.y,
+                name: displayName,
               }
             : l
         );
         commitChange({ ...current, layers: nextLayers });
         setSelectedId(existing.id);
       } else {
-        const maxW = current.canvasWidth - 40;
-        const maxH = current.canvasHeight - 40;
-        const scale = Math.min(maxW / dims.width, maxH / dims.height, 1);
-        const w = Math.max(40, Math.round(dims.width * scale));
-        const h = Math.max(40, Math.round(dims.height * scale));
         const newLayer: MainImageLayer = {
           id: createId('img'),
           type: 'main-image',
-          name: file.name.replace(/\.[^.]+$/, '') || 'Image principale',
+          name: displayName,
           visible: true,
           src,
           naturalWidth: dims.width,
           naturalHeight: dims.height,
-          x: Math.round((current.canvasWidth - w) / 2),
-          y: Math.round((current.canvasHeight - h) / 2),
-          width: w,
-          height: h,
+          x: placement.x,
+          y: placement.y,
+          width: placement.width,
+          height: placement.height,
         };
+        const nextLayers = [...current.layers];
+        const insertIdx = current.subjectSlot
+          ? Math.max(0, Math.min(nextLayers.length, current.subjectSlot.zIndex))
+          : 0;
+        nextLayers.splice(insertIdx, 0, newLayer);
         commitChange({
           ...current,
-          layers: [newLayer, ...current.layers],
+          layers: nextLayers,
         });
         setSelectedId(newLayer.id);
       }
@@ -344,6 +459,7 @@ export default function App() {
       radius: 16,
       borderColor: DEFAULT_ACCENT_COLOR,
       borderWidth: 2,
+      borderPosition: 'center',
       backgroundColor: '#FFFFFF',
       shadow: true,
       mode: 'loupe',
@@ -529,10 +645,60 @@ export default function App() {
 
   const handleLoadDemo = useCallback(() => {
     const demo = createDemoDocument();
-    commitChange(demo);
+    commitChange({ ...demo, subjectSlot: null });
     setSelectedId('layer-loupe-buttons');
     setLoupeAimMode(false);
   }, [commitChange]);
+
+  const handleSaveCurrentAsTemplate = useCallback((name: string) => {
+    const tpl = createTemplateFromDocument(docRef.current, name);
+    setTemplates((prev) => [tpl, ...prev]);
+  }, []);
+
+  const handleApplyTemplate = useCallback(
+    (template: LayoutTemplate) => {
+      const { nextDoc, selectedId: nextSel } = applyTemplateToDocument(
+        template,
+        docRef.current
+      );
+      commitChange(nextDoc);
+      setSelectedId(nextSel);
+      setLoupeAimMode(false);
+    },
+    [commitChange]
+  );
+
+  const handleDeleteTemplate = useCallback((id: string) => {
+    setTemplates((prev) => prev.filter((t) => t.id !== id));
+    setDefaultTemplateId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleToggleDefaultTemplate = useCallback((id: string) => {
+    setDefaultTemplateId((prev) => (prev === id ? null : id));
+  }, []);
+
+  const handleExportSingleTemplate = useCallback((template: LayoutTemplate) => {
+    const slug =
+      template.name
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'gabarit';
+    exportTemplatesToJson([template], `gabarit-${slug}.json`);
+  }, []);
+
+  const handleExportAllTemplates = useCallback(() => {
+    if (templates.length === 0) return;
+    exportTemplatesToJson(templates, 'gabarits-atelier-fiches.json');
+  }, [templates]);
+
+  const handleImportTemplatesFile = useCallback(async (file: File) => {
+    const text = await file.text();
+    const imported = parseImportedTemplatesJson(text);
+    setTemplates((prev) => [...imported, ...prev]);
+    return imported.length;
+  }, []);
 
   // Global keyboard shortcuts (Undo, Redo, Duplicate, Delete, Arrow nudge)
   useEffect(() => {
@@ -572,27 +738,70 @@ export default function App() {
         return;
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
-        e.preventDefault();
-        handleDeleteLayer(selectedId);
-        return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedGuideId) {
+          e.preventDefault();
+          handleDeleteGuide(selectedGuideId);
+          return;
+        }
+        if (selectedId) {
+          e.preventDefault();
+          handleDeleteLayer(selectedId);
+          return;
+        }
       }
 
-      if (
-        selectedId &&
-        ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)
-      ) {
-        e.preventDefault();
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
         const step = e.shiftKey ? 10 : 1;
-        const dx =
-          e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
-        const dy =
-          e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
-        const current = docRef.current;
-        const nextLayers = current.layers.map((l) =>
-          l.id === selectedId ? { ...l, x: l.x + dx, y: l.y + dy } : l
-        );
-        commitChange({ ...current, layers: nextLayers });
+
+        if (selectedGuideId) {
+          const activeGuide = customGuides.find((g) => g.id === selectedGuideId);
+          if (activeGuide) {
+            if (
+              activeGuide.orientation === 'vertical' &&
+              (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+            ) {
+              e.preventDefault();
+              const dx = e.key === 'ArrowRight' ? step : -step;
+              handleUpdateGuide(
+                activeGuide.id,
+                Math.max(
+                  0,
+                  Math.min(docRef.current.canvasWidth, activeGuide.position + dx)
+                )
+              );
+              return;
+            }
+            if (
+              activeGuide.orientation === 'horizontal' &&
+              (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+            ) {
+              e.preventDefault();
+              const dy = e.key === 'ArrowDown' ? step : -step;
+              handleUpdateGuide(
+                activeGuide.id,
+                Math.max(
+                  0,
+                  Math.min(docRef.current.canvasHeight, activeGuide.position + dy)
+                )
+              );
+              return;
+            }
+          }
+        }
+
+        if (selectedId) {
+          e.preventDefault();
+          const dx =
+            e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+          const dy =
+            e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+          const current = docRef.current;
+          const nextLayers = current.layers.map((l) =>
+            l.id === selectedId ? { ...l, x: l.x + dx, y: l.y + dy } : l
+          );
+          commitChange({ ...current, layers: nextLayers });
+        }
       }
     };
 
@@ -600,10 +809,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     commitChange,
+    customGuides,
+    handleDeleteGuide,
     handleDeleteLayer,
     handleDuplicateLayer,
     handleRedo,
     handleUndo,
+    handleUpdateGuide,
+    selectedGuideId,
     selectedId,
   ]);
 
@@ -617,6 +830,8 @@ export default function App() {
         canvasWidth={doc.canvasWidth}
         canvasHeight={doc.canvasHeight}
         onCanvasSizeChange={handleCanvasSizeChange}
+        safetyMargin={safetyMargin}
+        onSafetyMarginChange={handleSafetyMarginChange}
         showSafetyMargin={showSafetyMargin}
         onToggleSafetyMargin={() => setShowSafetyMargin((v) => !v)}
         showRectCenters={showRectCenters}
@@ -626,10 +841,13 @@ export default function App() {
         canUndo={past.length > 0}
         canRedo={future.length > 0}
         hasVisibleLayers={hasVisibleLayers}
+        templatesCount={templates.length}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onFitCanvasToContent={handleFitCanvasToContent}
         onLoadDemo={handleLoadDemo}
+        onOpenTemplates={() => setTemplatesOpen(true)}
+        onOpenPreview={() => setPreviewOpen(true)}
         onOpenExport={() => setExportOpen(true)}
       />
 
@@ -639,6 +857,7 @@ export default function App() {
           selectedId={selectedId}
           canvasWidth={doc.canvasWidth}
           canvasHeight={doc.canvasHeight}
+          safetyMargin={safetyMargin}
           hasMainImage={hasMainImage}
           onSelectLayer={handleSelectLayer}
           onUploadMainImage={handleUploadMainImage}
@@ -656,10 +875,17 @@ export default function App() {
         <CanvasStage
           doc={doc}
           selectedId={selectedId}
+          safetyMargin={safetyMargin}
           showSafetyMargin={showSafetyMargin}
           showRectCenters={showRectCenters}
           snapEnabled={snapEnabled}
           loupeAimMode={loupeAimMode}
+          customGuides={customGuides}
+          selectedGuideId={selectedGuideId}
+          showCustomGuides={showCustomGuides}
+          onSelectGuide={handleSelectGuide}
+          onAddGuide={handleAddGuide}
+          onUpdateGuide={handleUpdateGuide}
           onSelectLayer={handleSelectLayer}
           onLiveChangeDoc={setDoc}
           onCommitDoc={(prevDoc, nextDoc) => commitChange(nextDoc, prevDoc)}
@@ -671,9 +897,19 @@ export default function App() {
           layer={selectedLayer}
           canvasWidth={doc.canvasWidth}
           canvasHeight={doc.canvasHeight}
+          safetyMargin={safetyMargin}
           hasVisibleLayers={hasVisibleLayers}
           textPresets={textPresets}
           loupeAimMode={loupeAimMode}
+          customGuides={customGuides}
+          selectedGuideId={selectedGuideId}
+          showCustomGuides={showCustomGuides}
+          onToggleShowCustomGuides={() => setShowCustomGuides((v) => !v)}
+          onAddGuide={handleAddGuide}
+          onSelectGuide={handleSelectGuide}
+          onUpdateGuide={handleUpdateGuide}
+          onDeleteGuide={handleDeleteGuide}
+          onClearAllGuides={handleClearAllGuides}
           onToggleLoupeAimMode={() => setLoupeAimMode((v) => !v)}
           onCanvasSizeChange={handleCanvasSizeChange}
           onFitCanvasToContent={handleFitCanvasToContent}
@@ -691,6 +927,28 @@ export default function App() {
           }
         />
       </div>
+
+      <TemplatesModal
+        open={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        doc={doc}
+        templates={templates}
+        defaultTemplateId={defaultTemplateId}
+        onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
+        onApplyTemplate={handleApplyTemplate}
+        onDeleteTemplate={handleDeleteTemplate}
+        onToggleDefaultTemplate={handleToggleDefaultTemplate}
+        onExportSingleTemplate={handleExportSingleTemplate}
+        onExportAllTemplates={handleExportAllTemplates}
+        onImportTemplatesFile={handleImportTemplatesFile}
+      />
+
+      <PreviewModal
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        onOpenExport={() => setExportOpen(true)}
+        doc={doc}
+      />
 
       <ExportModal
         open={exportOpen}

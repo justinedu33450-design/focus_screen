@@ -1,5 +1,5 @@
 export const MAX_CANVAS_WIDTH = 600;
-export const MAX_CANVAS_HEIGHT = 490;
+export const MAX_CANVAS_HEIGHT = 500;
 export const MIN_CANVAS_SIZE = 40;
 export const SAFETY_MARGIN = 10;
 export const DEFAULT_ACCENT_COLOR = '#1F3A5F';
@@ -48,6 +48,7 @@ export interface MainImageLayer extends BaseLayer {
 }
 
 export type RectangleMode = 'loupe' | 'image';
+export type BorderPosition = 'inside' | 'center' | 'outside';
 
 export interface RectangleLayer extends BaseLayer {
   type: 'rectangle';
@@ -58,6 +59,7 @@ export interface RectangleLayer extends BaseLayer {
   radius: number;
   borderColor: string;
   borderWidth: number;
+  borderPosition?: BorderPosition;
   backgroundColor: string;
   shadow: boolean;
   mode: RectangleMode;
@@ -118,16 +120,66 @@ export type EditorLayer =
   | IconLayer
   | TextLayer;
 
+export interface SubjectSlot {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
+}
+
 export interface EditorDocument {
   canvasWidth: number;
   canvasHeight: number;
   layers: EditorLayer[]; // ordered bottom-to-top (index 0 = back, last = front)
+  subjectSlot?: SubjectSlot | null;
+}
+
+export interface SubjectSlotTemplateLayer {
+  id: string;
+  type: 'subject-slot';
+  name: string;
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type TemplateAnnotationLayer =
+  | RectangleLayer
+  | ArrowLayer
+  | IconLayer
+  | TextLayer;
+
+export type TemplateLayer = SubjectSlotTemplateLayer | TemplateAnnotationLayer;
+
+export interface LayoutTemplate {
+  id: string;
+  name: string;
+  createdAt: string;
+  canvasWidth: number;
+  canvasHeight: number;
+  layers: TemplateLayer[]; // ordered bottom-to-top
+}
+
+export interface TemplateExportBundle {
+  format: 'atelier-fiches-gabarits';
+  version: 1;
+  exportedAt: string;
+  templates: LayoutTemplate[];
+}
+
+export interface CustomGuide {
+  id: string;
+  orientation: 'horizontal' | 'vertical';
+  position: number;
 }
 
 export interface SnapGuide {
   orientation: 'vertical' | 'horizontal';
   position: number;
-  kind: 'canvas' | 'margin' | 'center' | 'element';
+  kind: 'canvas' | 'margin' | 'center' | 'element' | 'guide';
 }
 
 export interface BoundingBox {

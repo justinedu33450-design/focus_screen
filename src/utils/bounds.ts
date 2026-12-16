@@ -127,12 +127,15 @@ export function getLayerVisualBounds(layer: EditorLayer): BoundingBox {
         height: layer.height,
       };
     case 'rectangle': {
-      const halfStroke = layer.borderWidth / 2;
+      const bw = Math.max(0, layer.borderWidth);
+      const pos = layer.borderPosition ?? 'center';
+      const outset =
+        pos === 'inside' ? 0 : pos === 'outside' ? bw : bw / 2;
       return {
-        x: layer.x - halfStroke,
-        y: layer.y - halfStroke,
-        width: layer.width + layer.borderWidth,
-        height: layer.height + layer.borderWidth,
+        x: layer.x - outset,
+        y: layer.y - outset,
+        width: layer.width + outset * 2,
+        height: layer.height + outset * 2,
       };
     }
     case 'arrow': {
@@ -153,15 +156,16 @@ export function getLayerVisualBounds(layer: EditorLayer): BoundingBox {
 export function isLayerOutOfSafeMargin(
   layer: EditorLayer,
   canvasWidth: number,
-  canvasHeight: number
+  canvasHeight: number,
+  safetyMargin: number = SAFETY_MARGIN
 ): boolean {
   if (!layer.visible) return false;
   const b = getLayerVisualBounds(layer);
   const eps = 0.5;
   return (
-    b.x < SAFETY_MARGIN - eps ||
-    b.y < SAFETY_MARGIN - eps ||
-    b.x + b.width > canvasWidth - SAFETY_MARGIN + eps ||
-    b.y + b.height > canvasHeight - SAFETY_MARGIN + eps
+    b.x < safetyMargin - eps ||
+    b.y < safetyMargin - eps ||
+    b.x + b.width > canvasWidth - safetyMargin + eps ||
+    b.y + b.height > canvasHeight - safetyMargin + eps
   );
 }

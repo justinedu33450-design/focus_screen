@@ -130,25 +130,63 @@ function drawRectangle(
   const { x, y, width, height } = layer;
   const maxR = Math.min(width / 2, height / 2);
   const r = Math.max(0, Math.min(layer.radius, maxR));
+  const bw = Math.max(0, layer.borderWidth);
+  const borderPos = layer.borderPosition ?? 'center';
+
+  // Stroke centerline geometry depending on border alignment
+  const strokeOffset =
+    borderPos === 'inside' ? -bw / 2 : borderPos === 'outside' ? bw / 2 : 0;
+  const sx = x - strokeOffset;
+  const sy = y - strokeOffset;
+  const sw = width + strokeOffset * 2;
+  const sh = height + strokeOffset * 2;
+  const sr =
+    r > 0
+      ? Math.max(0, Math.min(r + strokeOffset, sw / 2, sh / 2))
+      : 0;
+
+  // Outer silhouette for shadow casting
+  const outerOffset =
+    borderPos === 'inside' ? 0 : borderPos === 'outside' ? bw : bw / 2;
+  const ox = x - outerOffset;
+  const oy = y - outerOffset;
+  const ow = width + outerOffset * 2;
+  const oh = height + outerOffset * 2;
+  const or =
+    r > 0
+      ? Math.max(0, Math.min(r + outerOffset, ow / 2, oh / 2))
+      : 0;
 
   ctx.save();
 
-  // Drop shadow around the rounded rect shape
+  // Drop shadow around the outer silhouette (shape + border)
   if (layer.shadow) {
     ctx.save();
     ctx.shadowColor = 'rgba(15, 23, 42, 0.22)';
     ctx.shadowBlur = 12;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 4;
-    ctx.beginPath();
-    ctx.roundRect(x, y, width, height, r);
-    // If background is transparent, fill with tiny alpha or stroke so shadow appears
     if (layer.backgroundColor === 'transparent') {
-      ctx.strokeStyle = layer.borderColor;
-      ctx.lineWidth = Math.max(1, layer.borderWidth);
-      ctx.stroke();
+      if (bw > 0 && sw > 0 && sh > 0) {
+        ctx.beginPath();
+        ctx.roundRect(sx, sy, sw, sh, sr);
+        ctx.strokeStyle = layer.borderColor;
+        ctx.lineWidth = bw;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.roundRect(x, y, width, height, r);
+        ctx.strokeStyle = layer.borderColor;
+        ctx.lineWidth = Math.max(1, bw);
+        ctx.stroke();
+      }
     } else {
-      ctx.fillStyle = layer.backgroundColor;
+      ctx.beginPath();
+      ctx.roundRect(ox, oy, ow, oh, or);
+      ctx.fillStyle =
+        bw > 0 && borderPos !== 'inside'
+          ? layer.borderColor
+          : layer.backgroundColor;
       ctx.fill();
     }
     ctx.restore();
@@ -206,12 +244,20 @@ function drawRectangle(
   ctx.restore();
 
   // Crisp border stroke on top
-  if (layer.borderWidth > 0) {
-    ctx.beginPath();
-    ctx.roundRect(x, y, width, height, r);
-    ctx.strokeStyle = layer.borderColor;
-    ctx.lineWidth = layer.borderWidth;
-    ctx.stroke();
+  if (bw > 0) {
+    if (sw > 0 && sh > 0) {
+      ctx.beginPath();
+      ctx.roundRect(sx, sy, sw, sh, sr);
+      ctx.strokeStyle = layer.borderColor;
+      ctx.lineWidth = bw;
+      ctx.stroke();
+    } else {
+      // Fallback if inside border thickness exceeds box dimensions
+      ctx.beginPath();
+      ctx.roundRect(x, y, width, height, r);
+      ctx.fillStyle = layer.borderColor;
+      ctx.fill();
+    }
   }
 
   ctx.restore();
